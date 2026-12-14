@@ -297,6 +297,16 @@ void start_plugin() {
     HANDLE h = CreateThread(nullptr, 0, plugin_thread, nullptr, 0, nullptr);
     if (h) CloseHandle(h); else g_running = false;
 }
+
+#ifdef NINOV_LAUNCHER_DLL
+DWORD WINAPI delayed_plugin_start(void*) {
+    // Give the injector and game startup a moment to finish before creating
+    // the WinRT/media worker and overlay window inside the game process.
+    Sleep(5000);
+    start_plugin();
+    return 0;
+}
+#endif
 }
 
 extern "C" __declspec(dllexport) void __stdcall InitializePlugin() { start_plugin(); }
@@ -305,12 +315,18 @@ extern "C" __declspec(dllexport) void __stdcall ShutdownPlugin() {
     if (g_window) PostMessageW(g_window, WM_CLOSE, 0, 0);
 }
 
-#ifdef NINOV_ASI
+#if defined(NINOV_ASI) || defined(NINOV_LAUNCHER_DLL)
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
+#ifdef NINOV_LAUNCHER_DLL
+        // Keep DllMain minimal; defer startup until the game/injector settles.
+        HANDLE h = CreateThread(nullptr, 0, delayed_plugin_start, nullptr, 0, nullptr);
+        if (h) CloseHandle(h);
+#else
         // Keep DllMain minimal: defer WinRT and UI initialization to a worker thread.
         start_plugin();
+#endif
     } else if (reason == DLL_PROCESS_DETACH) {
         g_stop = true;
     }
