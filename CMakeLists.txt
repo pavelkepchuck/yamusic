@@ -19,6 +19,7 @@ target_link_libraries(ninov_music_asi PRIVATE windowsapp dwmapi)
 set_target_properties(ninov_music_asi PROPERTIES
     PREFIX ""
     OUTPUT_NAME "ninov_music"
+    ARCHIVE_OUTPUT_NAME "ninov_music_asi"
     SUFFIX ".asi"
 )
 
