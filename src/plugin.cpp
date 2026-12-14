@@ -5,7 +5,6 @@
 #include <atomic>
 #include <string>
 #include <thread>
-#include <mutex>
 #include <algorithm>
 #include <cwctype>
 #include <utility>
@@ -25,6 +24,7 @@ constexpr UINT_PTR kPollTimer = 1;
 constexpr UINT kPollMs = 850;
 constexpr int kCollapsedW = 188, kCollapsedH = 42;
 constexpr int kExpandedW = 360, kExpandedH = 112;
+constexpr size_t kTextCapacity = 512;
 
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_stop{false};
@@ -34,12 +34,10 @@ HWND g_gameWindow = nullptr;
 bool g_expanded = false;
 bool g_playing = false;
 bool g_hasSession = false;
-std::wstring g_title = L"Нет активного трека";
-std::wstring g_artist = L"";
-std::wstring g_status = L"";
+wchar_t g_title[kTextCapacity] = L"Нет активного трека";
+wchar_t g_artist[kTextCapacity]{};
 GlobalSystemMediaTransportControlsSessionManager g_manager{nullptr};
 GlobalSystemMediaTransportControlsSession g_session{nullptr};
-std::mutex g_stateMutex;
 
 void log_event(const std::wstring& message) {
     wchar_t temp[MAX_PATH]{};
@@ -91,12 +89,18 @@ HWND find_game_window() {
 }
 
 void set_message(std::wstring title, std::wstring artist, bool playing, bool hasSession, bool trace = false) {
-    if (trace) log_event(L"State update: locking state mutex");
-    std::lock_guard<std::mutex> lock(g_stateMutex);
-    if (trace) log_event(L"State update: mutex acquired");
-    g_title = clean_text(std::move(title));
+    // This state is owned by the widget/message-loop thread. Keep it in POD
+    // buffers: some game launchers map DLLs without initializing CRT globals.
+    if (trace) log_event(L"State update: preparing text");
+    const std::wstring cleanTitle = clean_text(std::move(title));
+    const std::wstring cleanArtist = clean_text(std::move(artist));
+    const size_t titleLength = (std::min)(cleanTitle.size(), kTextCapacity - 1);
+    const size_t artistLength = (std::min)(cleanArtist.size(), kTextCapacity - 1);
+    std::copy_n(cleanTitle.data(), titleLength, g_title);
+    g_title[titleLength] = L'\0';
     if (trace) log_event(L"State update: title stored");
-    g_artist = clean_text(std::move(artist));
+    std::copy_n(cleanArtist.data(), artistLength, g_artist);
+    g_artist[artistLength] = L'\0';
     if (trace) log_event(L"State update: artist stored");
     g_playing = playing;
     g_hasSession = hasSession;
@@ -147,7 +151,6 @@ void poll_media() {
 }
 
 bool should_show_widget() {
-    std::lock_guard<std::mutex> lock(g_stateMutex);
     return g_hasSession; // Keep the capsule visible while paused so playback can be resumed.
 }
 
@@ -221,12 +224,8 @@ void paint_widget(HWND hwnd) {
     DeleteObject(bg);
     rounded_rect(mem, client, 28, RGB(9, 11, 16));
 
-    std::wstring title, artist;
-    bool playing, has;
-    {
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        title = g_title; artist = g_artist; playing = g_playing; has = g_hasSession;
-    }
+    std::wstring title(g_title), artist(g_artist);
+    bool playing = g_playing, has = g_hasSession;
 
     if (!g_expanded) {
         RECT dot{18, 15, 30, 27};
