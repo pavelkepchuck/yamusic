@@ -21,7 +21,10 @@ using namespace Windows::Media::Control;
 namespace {
 constexpr wchar_t kClassName[] = L"NinovMusicWidgetWindow";
 constexpr UINT_PTR kPollTimer = 1;
+constexpr UINT_PTR kAnimationTimer = 2;
 constexpr UINT kPollMs = 850;
+constexpr UINT kAnimationFrameMs = 15;
+constexpr ULONGLONG kAnimationDurationMs = 230;
 constexpr int kCollapsedW = 188, kCollapsedH = 42;
 constexpr int kExpandedW = 360, kExpandedH = 112;
 constexpr size_t kTextCapacity = 512;
@@ -32,6 +35,11 @@ std::atomic<bool> g_mediaPollTraced{false};
 HWND g_window = nullptr;
 HWND g_gameWindow = nullptr;
 bool g_expanded = false;
+bool g_animating = false;
+int g_currentW = kCollapsedW, g_currentH = kCollapsedH;
+int g_animationFromW = kCollapsedW, g_animationFromH = kCollapsedH;
+int g_animationToW = kCollapsedW, g_animationToH = kCollapsedH;
+ULONGLONG g_animationStart = 0;
 bool g_playing = false;
 bool g_hasSession = false;
 wchar_t g_title[kTextCapacity] = L"Нет активного трека";
@@ -192,12 +200,52 @@ void draw_text(HDC dc, const std::wstring& text, RECT r, int size, COLORREF colo
     DeleteObject(font);
 }
 
+void draw_triangle(HDC dc, POINT a, POINT b, POINT c, COLORREF color) {
+    POINT points[] = { a, b, c };
+    HBRUSH brush = CreateSolidBrush(color);
+    HPEN pen = CreatePen(PS_SOLID, 1, color);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    Polygon(dc, points, 3);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+void draw_transport_icon(HDC dc, RECT area, int kind, COLORREF color) {
+    const int cx = (area.left + area.right) / 2;
+    const int cy = (area.top + area.bottom) / 2;
+    if (kind == 0) { // previous
+        RECT bar{cx - 10, cy - 8, cx - 7, cy + 8};
+        rounded_rect(dc, bar, 2, color);
+        draw_triangle(dc, POINT{cx + 6, cy - 9}, POINT{cx - 5, cy}, POINT{cx + 6, cy + 9}, color);
+    } else if (kind == 1) { // play / pause
+        if (g_playing) {
+            rounded_rect(dc, RECT{cx - 6, cy - 9, cx - 1, cy + 9}, 2, color);
+            rounded_rect(dc, RECT{cx + 2, cy - 9, cx + 7, cy + 9}, 2, color);
+        } else {
+            draw_triangle(dc, POINT{cx - 6, cy - 10}, POINT{cx + 9, cy}, POINT{cx - 6, cy + 10}, color);
+        }
+    } else { // next
+        draw_triangle(dc, POINT{cx - 6, cy - 9}, POINT{cx + 5, cy}, POINT{cx - 6, cy + 9}, color);
+        rounded_rect(dc, RECT{cx + 7, cy - 8, cx + 10, cy + 8}, 2, color);
+    }
+}
+
+void update_window_region() {
+    if (!g_window) return;
+    const int diameter = (std::min)(g_currentH, 56);
+    HRGN region = CreateRoundRectRgn(0, 0, g_currentW + 1, g_currentH + 1, diameter, diameter);
+    if (region && !SetWindowRgn(g_window, region, TRUE)) DeleteObject(region);
+}
+
 void position_window() {
     if (!g_window) return;
     if (!g_gameWindow || !IsWindow(g_gameWindow)) g_gameWindow = find_game_window();
     RECT r{};
-    int width = g_expanded ? kExpandedW : kCollapsedW;
-    int height = g_expanded ? kExpandedH : kCollapsedH;
+    int width = g_currentW;
+    int height = g_currentH;
     if (g_gameWindow && GetClientRect(g_gameWindow, &r)) {
         POINT p{0, 0};
         ClientToScreen(g_gameWindow, &p);
@@ -207,6 +255,37 @@ void position_window() {
     } else {
         int x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
         SetWindowPos(g_window, HWND_TOPMOST, x, 12, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    update_window_region();
+}
+
+void begin_animation(bool expand) {
+    if (!g_window) return;
+    g_expanded = expand;
+    g_animationFromW = g_currentW;
+    g_animationFromH = g_currentH;
+    g_animationToW = expand ? kExpandedW : kCollapsedW;
+    g_animationToH = expand ? kExpandedH : kCollapsedH;
+    g_animationStart = GetTickCount64();
+    g_animating = true;
+    SetTimer(g_window, kAnimationTimer, kAnimationFrameMs, nullptr);
+}
+
+void animate_window() {
+    if (!g_animating || !g_window) return;
+    const ULONGLONG elapsed = GetTickCount64() - g_animationStart;
+    const double t = (std::min)(1.0, static_cast<double>(elapsed) / kAnimationDurationMs);
+    const double eased = t * t * (3.0 - 2.0 * t);
+    g_currentW = static_cast<int>(g_animationFromW + (g_animationToW - g_animationFromW) * eased + 0.5);
+    g_currentH = static_cast<int>(g_animationFromH + (g_animationToH - g_animationFromH) * eased + 0.5);
+    position_window();
+    InvalidateRect(g_window, nullptr, FALSE);
+    if (t >= 1.0) {
+        g_currentW = g_animationToW;
+        g_currentH = g_animationToH;
+        g_animating = false;
+        KillTimer(g_window, kAnimationTimer);
+        position_window();
     }
 }
 
@@ -227,7 +306,8 @@ void paint_widget(HWND hwnd) {
     std::wstring title(g_title), artist(g_artist);
     bool playing = g_playing, has = g_hasSession;
 
-    if (!g_expanded) {
+    const bool expandedVisual = g_currentH > kCollapsedH + 16;
+    if (!expandedVisual) {
         RECT dot{18, 15, 30, 27};
         HBRUSH db = CreateSolidBrush(has ? (playing ? RGB(45, 220, 160) : RGB(245, 180, 70)) : RGB(100, 105, 115));
         FillRect(mem, &dot, db); DeleteObject(db);
@@ -245,9 +325,9 @@ void paint_widget(HWND hwnd) {
         RECT prev{client.right/2-91, cy-17, client.right/2-43, cy+17};
         RECT toggle{client.right/2-24, cy-17, client.right/2+24, cy+17};
         RECT next{client.right/2+43, cy-17, client.right/2+91, cy+17};
-        draw_text(mem, L"◀|", prev, 17, RGB(235, 239, 245));
-        draw_text(mem, playing ? L"Ⅱ" : L"▶", toggle, 19, RGB(255,255,255));
-        draw_text(mem, L"|▶", next, 17, RGB(235, 239, 245));
+        draw_transport_icon(mem, prev, 0, RGB(235, 239, 245));
+        draw_transport_icon(mem, toggle, 1, RGB(255, 255, 255));
+        draw_transport_icon(mem, next, 2, RGB(235, 239, 245));
     }
 
     BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
@@ -261,7 +341,9 @@ LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_PAINT: paint_widget(hwnd); return 0;
     case WM_TIMER:
-        if (wp == kPollTimer) {
+        if (wp == kAnimationTimer) {
+            animate_window();
+        } else if (wp == kPollTimer) {
             poll_media();
             bool visible = should_show_widget();
             if (!visible && !g_expanded) ShowWindow(hwnd, SW_HIDE);
@@ -273,10 +355,10 @@ LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_LBUTTONUP: {
+        if (g_animating) return 0;
         POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (!g_expanded) {
-            g_expanded = true;
-            position_window();
+            begin_animation(true);
         } else {
             int mid = kExpandedW / 2;
             if (p.y >= 58 && p.y <= 105) {
@@ -284,8 +366,7 @@ LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (p.x > mid + 34) send_transport(2);
                 else send_transport(1);
             } else {
-                g_expanded = false;
-                position_window();
+                begin_animation(false);
             }
         }
         InvalidateRect(hwnd, nullptr, TRUE);
@@ -293,7 +374,11 @@ LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
-    case WM_DESTROY: KillTimer(hwnd, kPollTimer); PostQuitMessage(0); return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, kPollTimer);
+        KillTimer(hwnd, kAnimationTimer);
+        PostQuitMessage(0);
+        return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
