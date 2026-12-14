@@ -28,6 +28,7 @@ constexpr int kExpandedW = 360, kExpandedH = 112;
 
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_stop{false};
+std::atomic<bool> g_mediaPollTraced{false};
 HWND g_window = nullptr;
 HWND g_gameWindow = nullptr;
 bool g_expanded = false;
@@ -98,25 +99,36 @@ void set_message(std::wstring title, std::wstring artist, bool playing, bool has
 }
 
 void poll_media() {
+    const bool trace = !g_mediaPollTraced.exchange(true);
     try {
         if (!g_manager) {
+            if (trace) log_event(L"Poll: requesting session manager");
             g_manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+            if (trace) log_event(L"Poll: session manager ready");
         }
+        if (trace) log_event(L"Poll: GetCurrentSession starting");
         auto current = g_manager.GetCurrentSession();
+        if (trace) log_event(current ? L"Poll: session returned" : L"Poll: no current session");
         if (!current) {
             g_session = nullptr;
             set_message(L"Нет активного трека", L"", false, false);
             return;
         }
+        if (trace) log_event(L"Poll: storing current session");
         g_session = current;
+        if (trace) log_event(L"Poll: media properties request starting");
         auto props = current.TryGetMediaPropertiesAsync().get();
+        if (trace) log_event(L"Poll: media properties received");
+        if (trace) log_event(L"Poll: playback info request starting");
         auto info = current.GetPlaybackInfo();
+        if (trace) log_event(L"Poll: playback info received");
         auto status = info.PlaybackStatus();
         bool playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
         bool active = status != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped &&
                       status != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed;
         std::wstring title = props.Title().c_str();
         std::wstring artist = props.Artist().c_str();
+        if (trace) log_event(L"Poll: metadata read");
         if (title.empty()) title = L"Неизвестный трек";
         set_message(title, artist, playing, active);
     } catch (...) {
