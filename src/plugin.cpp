@@ -40,6 +40,32 @@ GlobalSystemMediaTransportControlsSessionManager g_manager{nullptr};
 GlobalSystemMediaTransportControlsSession g_session{nullptr};
 std::mutex g_stateMutex;
 
+void log_event(const std::wstring& message) {
+    wchar_t temp[MAX_PATH]{};
+    DWORD length = GetTempPathW(MAX_PATH, temp);
+    if (!length || length >= MAX_PATH) return;
+    std::wstring path(temp, length);
+    path += L"ninov_music.log";
+
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t prefix[96]{};
+    swprintf_s(prefix, L"[%04u-%02u-%02u %02u:%02u:%02u.%03u pid=%lu] ",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
+        now.wSecond, now.wMilliseconds, GetCurrentProcessId());
+    std::wstring line(prefix);
+    line += message;
+    line += L"\r\n";
+
+    HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(file, line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(file);
+}
+
 std::wstring clean_text(std::wstring s) {
     s.erase(std::remove_if(s.begin(), s.end(), [](wchar_t c) {
         return c == L'\r' || c == L'\n' || c == 0;
@@ -94,6 +120,8 @@ void poll_media() {
         if (title.empty()) title = L"Неизвестный трек";
         set_message(title, artist, playing, active);
     } catch (...) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true)) log_event(L"Media session polling failed");
         set_message(L"Медиа недоступны", L"Проверьте Windows Media Session", false, false);
     }
 }
@@ -251,26 +279,34 @@ LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-DWORD WINAPI plugin_thread(void*) {
+DWORD WINAPI plugin_thread_impl(void*) {
+    log_event(L"Worker entered");
     bool apartment_initialized = false;
     try {
         // Media-session async operations are synchronously waited on below; use MTA
         // so C++/WinRT .get() does not block a single-threaded apartment.
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         apartment_initialized = true;
+        log_event(L"WinRT MTA initialized");
         g_manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-    } catch (...) {}
+        log_event(L"Media session manager acquired");
+    } catch (...) {
+        log_event(L"WinRT/media manager initialization failed");
+    }
     WNDCLASSEXW wc{sizeof(wc)};
     wc.lpfnWndProc = widget_proc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = kClassName;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    RegisterClassExW(&wc);
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        log_event(L"RegisterClassExW failed");
+    }
 
     g_gameWindow = find_game_window();
     g_window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         kClassName, L"ninov.music", WS_POPUP, 0, 0, kCollapsedW, kCollapsedH,
         nullptr, nullptr, wc.hInstance, nullptr);
+    log_event(g_window ? L"Widget window created" : L"CreateWindowExW failed");
     if (g_window) {
         SetLayeredWindowAttributes(g_window, 0, 246, LWA_ALPHA);
         SetTimer(g_window, kPollTimer, kPollMs, nullptr);
@@ -287,15 +323,35 @@ DWORD WINAPI plugin_thread(void*) {
     }
     if (apartment_initialized) winrt::uninit_apartment();
     g_running = false;
+    log_event(L"Worker exited");
     return 0;
+}
+
+int plugin_worker_exception_filter() {
+    log_event(L"Structured exception in plugin worker; worker stopped");
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+DWORD WINAPI plugin_thread(void* context) {
+    __try {
+        return plugin_thread_impl(context);
+    } __except (plugin_worker_exception_filter()) {
+        g_running = false;
+        return 1;
+    }
 }
 
 void start_plugin() {
     bool expected = false;
     if (!g_running.compare_exchange_strong(expected, true)) return;
     g_stop = false;
+    log_event(L"Plugin start requested");
     HANDLE h = CreateThread(nullptr, 0, plugin_thread, nullptr, 0, nullptr);
-    if (h) CloseHandle(h); else g_running = false;
+    if (h) CloseHandle(h);
+    else {
+        g_running = false;
+        log_event(L"CreateThread failed");
+    }
 }
 
 #ifdef NINOV_LAUNCHER_DLL
@@ -303,6 +359,7 @@ DWORD WINAPI delayed_plugin_start(void*) {
     // Give the injector and game startup a moment to finish before creating
     // the WinRT/media worker and overlay window inside the game process.
     Sleep(5000);
+    log_event(L"Launcher DLL delay elapsed");
     start_plugin();
     return 0;
 }
