@@ -334,10 +334,10 @@ DWORD WINAPI plugin_thread_impl(void*) {
     return 0;
 }
 
-int plugin_worker_exception_filter() {
+int plugin_worker_exception_filter(DWORD exceptionCode) {
     wchar_t detail[96]{};
     swprintf_s(detail, L"Structured exception 0x%08lX in plugin worker; worker stopped",
-        static_cast<unsigned long>(GetExceptionCode()));
+        static_cast<unsigned long>(exceptionCode));
     log_event(detail);
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -345,7 +345,7 @@ int plugin_worker_exception_filter() {
 DWORD WINAPI plugin_thread(void* context) {
     __try {
         return plugin_thread_impl(context);
-    } __except (plugin_worker_exception_filter()) {
+    } __except (plugin_worker_exception_filter(GetExceptionCode())) {
         g_running = false;
         return 1;
     }
