@@ -90,12 +90,17 @@ HWND find_game_window() {
     return data.found;
 }
 
-void set_message(std::wstring title, std::wstring artist, bool playing, bool hasSession) {
+void set_message(std::wstring title, std::wstring artist, bool playing, bool hasSession, bool trace = false) {
+    if (trace) log_event(L"State update: locking state mutex");
     std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (trace) log_event(L"State update: mutex acquired");
     g_title = clean_text(std::move(title));
+    if (trace) log_event(L"State update: title stored");
     g_artist = clean_text(std::move(artist));
+    if (trace) log_event(L"State update: artist stored");
     g_playing = playing;
     g_hasSession = hasSession;
+    if (trace) log_event(L"State update: complete");
 }
 
 void poll_media() {
@@ -129,8 +134,11 @@ void poll_media() {
         std::wstring title = props.Title().c_str();
         std::wstring artist = props.Artist().c_str();
         if (trace) log_event(L"Poll: metadata read");
+        if (trace) log_event(L"Poll: defaulting empty title if needed");
         if (title.empty()) title = L"Неизвестный трек";
-        set_message(title, artist, playing, active);
+        if (trace) log_event(L"Poll: updating widget state");
+        set_message(title, artist, playing, active, trace);
+        if (trace) log_event(L"Poll: widget state updated");
     } catch (...) {
         static std::atomic<bool> reported{false};
         if (!reported.exchange(true)) log_event(L"Media session polling failed");
