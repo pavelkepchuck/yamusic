@@ -1,0 +1,315 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <windowsx.h>
+#include <dwmapi.h>
+#include <atomic>
+#include <string>
+#include <thread>
+#include <mutex>
+#include <algorithm>
+#include <cwctype>
+#include <utility>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Media.h>
+#include <winrt/Windows.Media.Control.h>
+
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "windowsapp.lib")
+
+using namespace winrt;
+using namespace Windows::Media::Control;
+
+namespace {
+constexpr wchar_t kClassName[] = L"NinovMusicWidgetWindow";
+constexpr UINT_PTR kPollTimer = 1;
+constexpr UINT kPollMs = 850;
+constexpr int kCollapsedW = 188, kCollapsedH = 42;
+constexpr int kExpandedW = 360, kExpandedH = 112;
+
+std::atomic<bool> g_running{false};
+std::atomic<bool> g_stop{false};
+HWND g_window = nullptr;
+HWND g_gameWindow = nullptr;
+bool g_expanded = false;
+bool g_playing = false;
+bool g_hasSession = false;
+std::wstring g_title = L"Нет активного трека";
+std::wstring g_artist = L"";
+std::wstring g_status = L"";
+GlobalSystemMediaTransportControlsSessionManager g_manager{nullptr};
+GlobalSystemMediaTransportControlsSession g_session{nullptr};
+std::mutex g_stateMutex;
+
+std::wstring clean_text(std::wstring s) {
+    s.erase(std::remove_if(s.begin(), s.end(), [](wchar_t c) {
+        return c == L'\r' || c == L'\n' || c == 0;
+    }), s.end());
+    return s;
+}
+
+HWND find_game_window() {
+    DWORD pid = GetCurrentProcessId();
+    struct EnumData { DWORD pid; HWND found; } data{pid, nullptr};
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* d = reinterpret_cast<EnumData*>(lp);
+        DWORD owner = 0;
+        GetWindowThreadProcessId(h, &owner);
+        if (owner == d->pid && IsWindowVisible(h) && GetWindow(h, GW_OWNER) == nullptr) {
+            d->found = h;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&data));
+    return data.found;
+}
+
+void set_message(std::wstring title, std::wstring artist, bool playing, bool hasSession) {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    g_title = clean_text(std::move(title));
+    g_artist = clean_text(std::move(artist));
+    g_playing = playing;
+    g_hasSession = hasSession;
+}
+
+void poll_media() {
+    try {
+        if (!g_manager) {
+            g_manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+        }
+        auto current = g_manager.GetCurrentSession();
+        if (!current) {
+            g_session = nullptr;
+            set_message(L"Нет активного трека", L"", false, false);
+            return;
+        }
+        g_session = current;
+        auto props = current.TryGetMediaPropertiesAsync().get();
+        auto info = current.GetPlaybackInfo();
+        auto status = info.PlaybackStatus();
+        bool playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        bool active = status != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped &&
+                      status != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed;
+        std::wstring title = props.Title().c_str();
+        std::wstring artist = props.Artist().c_str();
+        if (title.empty()) title = L"Неизвестный трек";
+        set_message(title, artist, playing, active);
+    } catch (...) {
+        set_message(L"Медиа недоступны", L"Проверьте Windows Media Session", false, false);
+    }
+}
+
+bool should_show_widget() {
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    return g_hasSession; // Keep the capsule visible while paused so playback can be resumed.
+}
+
+void send_transport(int action) {
+    try {
+        if (!g_session) return;
+        if (action == 0) g_session.TrySkipPreviousAsync().get();
+        else if (action == 1) {
+            auto info = g_session.GetPlaybackInfo();
+            bool playing = info && info.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+            if (playing) g_session.TryPauseAsync().get();
+            else g_session.TryPlayAsync().get();
+        } else if (action == 2) g_session.TrySkipNextAsync().get();
+    } catch (...) {}
+    poll_media();
+}
+
+void rounded_rect(HDC dc, RECT r, int radius, COLORREF color) {
+    HBRUSH brush = CreateSolidBrush(color);
+    HPEN pen = CreatePen(PS_SOLID, 1, color);
+    auto oldBrush = SelectObject(dc, brush);
+    auto oldPen = SelectObject(dc, pen);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+void draw_text(HDC dc, const std::wstring& text, RECT r, int size, COLORREF color, UINT flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS) {
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    HFONT font = CreateFontW(-size, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    auto old = SelectObject(dc, font);
+    DrawTextW(dc, text.c_str(), -1, &r, flags);
+    SelectObject(dc, old);
+    DeleteObject(font);
+}
+
+void position_window() {
+    if (!g_window) return;
+    if (!g_gameWindow || !IsWindow(g_gameWindow)) g_gameWindow = find_game_window();
+    RECT r{};
+    int width = g_expanded ? kExpandedW : kCollapsedW;
+    int height = g_expanded ? kExpandedH : kCollapsedH;
+    if (g_gameWindow && GetClientRect(g_gameWindow, &r)) {
+        POINT p{0, 0};
+        ClientToScreen(g_gameWindow, &p);
+        int x = p.x + ((r.right - r.left) - width) / 2;
+        int y = p.y + 12;
+        SetWindowPos(g_window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else {
+        int x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
+        SetWindowPos(g_window, HWND_TOPMOST, x, 12, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
+void paint_widget(HWND hwnd) {
+    PAINTSTRUCT ps{};
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, client.right, client.bottom);
+    auto oldBmp = SelectObject(mem, bmp);
+
+    HBRUSH bg = CreateSolidBrush(RGB(9, 11, 16));
+    FillRect(mem, &client, bg);
+    DeleteObject(bg);
+    rounded_rect(mem, client, 28, RGB(9, 11, 16));
+
+    std::wstring title, artist;
+    bool playing, has;
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        title = g_title; artist = g_artist; playing = g_playing; has = g_hasSession;
+    }
+
+    if (!g_expanded) {
+        RECT dot{18, 15, 30, 27};
+        HBRUSH db = CreateSolidBrush(has ? (playing ? RGB(45, 220, 160) : RGB(245, 180, 70)) : RGB(100, 105, 115));
+        FillRect(mem, &dot, db); DeleteObject(db);
+        RECT tr{42, 4, client.right - 15, client.bottom - 4};
+        draw_text(mem, has ? title : L"ninov.music", tr, 15, RGB(245, 247, 250));
+    } else {
+        RECT head{18, 8, client.right - 18, 32};
+        draw_text(mem, title, head, 15, RGB(248, 249, 252));
+        RECT sub{18, 31, client.right - 18, 52};
+        draw_text(mem, artist.empty() ? (has ? L" " : L"Ожидание воспроизведения") : artist, sub, 12, RGB(150, 160, 174));
+        const int cy = 80;
+        rounded_rect(mem, RECT{client.right/2-91, cy-18, client.right/2-43, cy+18}, 12, RGB(27, 31, 40));
+        rounded_rect(mem, RECT{client.right/2-24, cy-18, client.right/2+24, cy+18}, 12, RGB(35, 105, 220));
+        rounded_rect(mem, RECT{client.right/2+43, cy-18, client.right/2+91, cy+18}, 12, RGB(27, 31, 40));
+        RECT prev{client.right/2-91, cy-17, client.right/2-43, cy+17};
+        RECT toggle{client.right/2-24, cy-17, client.right/2+24, cy+17};
+        RECT next{client.right/2+43, cy-17, client.right/2+91, cy+17};
+        draw_text(mem, L"◀|", prev, 17, RGB(235, 239, 245));
+        draw_text(mem, playing ? L"Ⅱ" : L"▶", toggle, 19, RGB(255,255,255));
+        draw_text(mem, L"|▶", next, 17, RGB(235, 239, 245));
+    }
+
+    BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: paint_widget(hwnd); return 0;
+    case WM_TIMER:
+        if (wp == kPollTimer) {
+            poll_media();
+            bool visible = should_show_widget();
+            if (!visible && !g_expanded) ShowWindow(hwnd, SW_HIDE);
+            else {
+                position_window();
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP: {
+        POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (!g_expanded) {
+            g_expanded = true;
+            position_window();
+        } else {
+            int mid = kExpandedW / 2;
+            if (p.y >= 58 && p.y <= 105) {
+                if (p.x < mid - 34) send_transport(0);
+                else if (p.x > mid + 34) send_transport(2);
+                else send_transport(1);
+            } else {
+                g_expanded = false;
+                position_window();
+            }
+        }
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
+    }
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    case WM_DESTROY: KillTimer(hwnd, kPollTimer); PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+DWORD WINAPI plugin_thread(void*) {
+    try {
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
+        g_manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+    } catch (...) {}
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = widget_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = kClassName;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassExW(&wc);
+
+    g_gameWindow = find_game_window();
+    g_window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kClassName, L"ninov.music", WS_POPUP, 0, 0, kCollapsedW, kCollapsedH,
+        nullptr, nullptr, wc.hInstance, nullptr);
+    if (g_window) {
+        SetLayeredWindowAttributes(g_window, 0, 246, LWA_ALPHA);
+        SetTimer(g_window, kPollTimer, kPollMs, nullptr);
+        poll_media();
+        position_window();
+        ShowWindow(g_window, SW_HIDE);
+        MSG msg{};
+        while (!g_stop.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (IsWindow(g_window)) DestroyWindow(g_window);
+        g_window = nullptr;
+    }
+    if (winrt::get_apartment_type() != winrt::apartment_type::none) winrt::uninit_apartment();
+    g_running = false;
+    return 0;
+}
+
+void start_plugin() {
+    bool expected = false;
+    if (!g_running.compare_exchange_strong(expected, true)) return;
+    g_stop = false;
+    HANDLE h = CreateThread(nullptr, 0, plugin_thread, nullptr, 0, nullptr);
+    if (h) CloseHandle(h); else g_running = false;
+}
+}
+
+extern "C" __declspec(dllexport) void __stdcall InitializePlugin() { start_plugin(); }
+extern "C" __declspec(dllexport) void __stdcall ShutdownPlugin() {
+    g_stop = true;
+    if (g_window) PostMessageW(g_window, WM_CLOSE, 0, 0);
+}
+
+#ifdef NINOV_ASI
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(instance);
+        // Keep DllMain minimal: defer WinRT and UI initialization to a worker thread.
+        start_plugin();
+    } else if (reason == DLL_PROCESS_DETACH) {
+        g_stop = true;
+    }
+    return TRUE;
+}
+#endif

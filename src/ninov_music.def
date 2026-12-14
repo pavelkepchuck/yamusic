@@ -1,0 +1,4 @@
+LIBRARY "ninov_music"
+EXPORTS
+    InitializePlugin=_InitializePlugin@0
+    ShutdownPlugin=_ShutdownPlugin@0

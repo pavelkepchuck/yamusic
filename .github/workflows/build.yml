@@ -1,0 +1,21 @@
+name: Build ninov.music (Win32)
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure x86
+        run: cmake -S . -B build -A Win32 -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ninov-music-win32
+          path: |
+            build/Release/ninov_music.asi
+            build/Release/ninov_music.dll
