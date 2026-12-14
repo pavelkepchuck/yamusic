@@ -305,7 +305,7 @@ extern "C" __declspec(dllexport) void __stdcall ShutdownPlugin() {
     if (g_window) PostMessageW(g_window, WM_CLOSE, 0, 0);
 }
 
-#ifdef NINOV_ASI
+#ifdef NINOV_AUTOSTART
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);

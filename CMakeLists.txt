@@ -14,7 +14,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(ninov_music_asi SHARED src/plugin.cpp)
-target_compile_definitions(ninov_music_asi PRIVATE NINOV_ASI UNICODE _UNICODE)
+target_compile_definitions(ninov_music_asi PRIVATE NINOV_AUTOSTART UNICODE _UNICODE)
 target_link_libraries(ninov_music_asi PRIVATE windowsapp dwmapi)
 set_target_properties(ninov_music_asi PROPERTIES
     PREFIX ""
@@ -24,7 +24,7 @@ set_target_properties(ninov_music_asi PROPERTIES
 )
 
 add_library(ninov_music_dll SHARED src/plugin.cpp src/ninov_music.def)
-target_compile_definitions(ninov_music_dll PRIVATE UNICODE _UNICODE)
+target_compile_definitions(ninov_music_dll PRIVATE NINOV_AUTOSTART UNICODE _UNICODE)
 target_link_libraries(ninov_music_dll PRIVATE windowsapp dwmapi)
 set_target_properties(ninov_music_dll PROPERTIES
     PREFIX ""
