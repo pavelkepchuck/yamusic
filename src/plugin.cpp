@@ -254,7 +254,9 @@ LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 DWORD WINAPI plugin_thread(void*) {
     bool apartment_initialized = false;
     try {
-        winrt::init_apartment(winrt::apartment_type::single_threaded);
+        // Media-session async operations are synchronously waited on below; use MTA
+        // so C++/WinRT .get() does not block a single-threaded apartment.
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
         apartment_initialized = true;
         g_manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
     } catch (...) {}
