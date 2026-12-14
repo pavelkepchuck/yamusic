@@ -308,11 +308,18 @@ DWORD WINAPI plugin_thread_impl(void*) {
         nullptr, nullptr, wc.hInstance, nullptr);
     log_event(g_window ? L"Widget window created" : L"CreateWindowExW failed");
     if (g_window) {
-        SetLayeredWindowAttributes(g_window, 0, 246, LWA_ALPHA);
-        SetTimer(g_window, kPollTimer, kPollMs, nullptr);
+        BOOL layered = SetLayeredWindowAttributes(g_window, 0, 246, LWA_ALPHA);
+        log_event(layered ? L"Layered window configured" : L"SetLayeredWindowAttributes failed");
+        UINT_PTR timer = SetTimer(g_window, kPollTimer, kPollMs, nullptr);
+        log_event(timer ? L"Poll timer started" : L"SetTimer failed");
+        log_event(L"Initial media poll starting");
         poll_media();
+        log_event(L"Initial media poll finished");
+        log_event(L"Initial window positioning starting");
         position_window();
+        log_event(L"Initial window positioning finished");
         ShowWindow(g_window, SW_HIDE);
+        log_event(L"Widget window initialized");
         MSG msg{};
         while (!g_stop.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);
@@ -328,7 +335,10 @@ DWORD WINAPI plugin_thread_impl(void*) {
 }
 
 int plugin_worker_exception_filter() {
-    log_event(L"Structured exception in plugin worker; worker stopped");
+    wchar_t detail[96]{};
+    swprintf_s(detail, L"Structured exception 0x%08lX in plugin worker; worker stopped",
+        static_cast<unsigned long>(GetExceptionCode()));
+    log_event(detail);
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
