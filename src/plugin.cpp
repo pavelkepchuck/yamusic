@@ -8,6 +8,11 @@
 #include <algorithm>
 #include <cwctype>
 #include <utility>
+#include <cmath>
+#include <mmdeviceapi.h>
+#include <audiopolicy.h>
+#include <appmodel.h>
+#include <vector>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Media.h>
 #include <winrt/Windows.Media.Control.h>
@@ -22,12 +27,18 @@ namespace {
 constexpr wchar_t kClassName[] = L"NinovMusicWidgetWindow";
 constexpr UINT_PTR kPollTimer = 1;
 constexpr UINT_PTR kAnimationTimer = 2;
+constexpr UINT_PTR kVizTimer = 3;
+constexpr UINT_PTR kNoticeTimer = 4;
 constexpr UINT kPollMs = 850;
 constexpr UINT kAnimationFrameMs = 15;
+constexpr UINT kVizMs = 65;
+constexpr UINT kNoticeCheckMs = 80;
 constexpr ULONGLONG kAnimationDurationMs = 230;
+constexpr ULONGLONG kNoticeDurationMs = 4200;
 constexpr int kCollapsedW = 188, kCollapsedH = 42;
-constexpr int kExpandedW = 360, kExpandedH = 112;
+constexpr int kExpandedW = 360, kExpandedH = 154;
 constexpr size_t kTextCapacity = 512;
+constexpr int kVolumeTrackLeft = 72, kVolumeTrackRight = 292, kVolumeTrackY = 132;
 
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_stop{false};
@@ -36,12 +47,18 @@ HWND g_window = nullptr;
 HWND g_gameWindow = nullptr;
 bool g_expanded = false;
 bool g_animating = false;
+bool g_noticeActive = false;
+ULONGLONG g_noticeUntil = 0;
 int g_currentW = kCollapsedW, g_currentH = kCollapsedH;
 int g_animationFromW = kCollapsedW, g_animationFromH = kCollapsedH;
 int g_animationToW = kCollapsedW, g_animationToH = kCollapsedH;
 ULONGLONG g_animationStart = 0;
 bool g_playing = false;
 bool g_hasSession = false;
+bool g_volumeDragging = false;
+bool g_volumeAvailable = false;
+float g_volume = 0.5f;
+ISimpleAudioVolume* g_musicVolumeControl = nullptr;
 wchar_t g_title[kTextCapacity] = L"Нет активного трека";
 wchar_t g_artist[kTextCapacity]{};
 GlobalSystemMediaTransportControlsSessionManager g_manager{nullptr};
@@ -73,6 +90,130 @@ void log_event(const std::wstring& message) {
     CloseHandle(file);
 }
 
+std::wstring lowercase(std::wstring value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](wchar_t c) {
+        return static_cast<wchar_t>(std::towlower(c));
+    });
+    return value;
+}
+
+bool process_matches_media_app(DWORD pid, const std::wstring& appId) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+
+    bool matches = false;
+    UINT32 appIdLength = 0;
+    LONG appIdResult = GetApplicationUserModelId(process, &appIdLength, nullptr);
+    if (appIdResult == ERROR_INSUFFICIENT_BUFFER && appIdLength > 0) {
+        std::vector<wchar_t> processAppId(appIdLength);
+        if (GetApplicationUserModelId(process, &appIdLength, processAppId.data()) == ERROR_SUCCESS) {
+            matches = lowercase(processAppId.data()) == lowercase(appId);
+        }
+    }
+
+    if (!matches) {
+        wchar_t imagePath[MAX_PATH]{};
+        DWORD imageLength = MAX_PATH;
+        if (QueryFullProcessImageNameW(process, 0, imagePath, &imageLength)) {
+            std::wstring executable(imagePath, imageLength);
+            const size_t slash = executable.find_last_of(L"\\/");
+            executable = lowercase(executable.substr(slash == std::wstring::npos ? 0 : slash + 1));
+            const size_t dot = executable.find_last_of(L'.');
+            if (dot != std::wstring::npos) executable.resize(dot);
+
+            const std::wstring normalizedAppId = lowercase(appId);
+            matches = !executable.empty() && normalizedAppId.find(executable) != std::wstring::npos;
+            size_t start = 0;
+            while (!matches && start < normalizedAppId.size()) {
+                const size_t end = normalizedAppId.find_first_of(L"._!-", start);
+                const size_t tokenEnd = end == std::wstring::npos ? normalizedAppId.size() : end;
+                const std::wstring token = normalizedAppId.substr(start, tokenEnd - start);
+                if (token.size() >= 4 && executable.find(token) != std::wstring::npos) matches = true;
+                start = tokenEnd + 1;
+            }
+        }
+    }
+    CloseHandle(process);
+    return matches;
+}
+
+ISimpleAudioVolume* find_media_app_volume(const std::wstring& appId) {
+    IMMDeviceEnumerator* enumerator = nullptr;
+    IMMDevice* device = nullptr;
+    IAudioSessionManager2* manager = nullptr;
+    IAudioSessionEnumerator* sessions = nullptr;
+    ISimpleAudioVolume* best = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&enumerator));
+    if (SUCCEEDED(hr)) hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
+    if (SUCCEEDED(hr)) hr = device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+        reinterpret_cast<void**>(&manager));
+    if (SUCCEEDED(hr)) hr = manager->GetSessionEnumerator(&sessions);
+    if (SUCCEEDED(hr)) {
+        int count = 0;
+        if (SUCCEEDED(sessions->GetCount(&count))) {
+            for (int i = 0; i < count; ++i) {
+                IAudioSessionControl* control = nullptr;
+                if (FAILED(sessions->GetSession(i, &control)) || !control) continue;
+                AudioSessionState state = AudioSessionStateExpired;
+                control->GetState(&state);
+                IAudioSessionControl2* control2 = nullptr;
+                DWORD pid = 0;
+                ISimpleAudioVolume* simple = nullptr;
+                if (state != AudioSessionStateExpired &&
+                    SUCCEEDED(control->QueryInterface(IID_PPV_ARGS(&control2))) && control2) {
+                    control2->GetProcessId(&pid);
+                    if (pid && process_matches_media_app(pid, appId))
+                        control->QueryInterface(IID_PPV_ARGS(&simple));
+                }
+                if (control2) control2->Release();
+                control->Release();
+                if (!simple) continue;
+                if (state == AudioSessionStateActive) {
+                    if (best) best->Release();
+                    best = simple;
+                    break;
+                }
+                if (!best) best = simple;
+                else simple->Release();
+            }
+        }
+    }
+    if (sessions) sessions->Release();
+    if (manager) manager->Release();
+    if (device) device->Release();
+    if (enumerator) enumerator->Release();
+    return best;
+}
+
+bool get_media_app_volume(float& value) {
+    if (!g_musicVolumeControl) return false;
+    return SUCCEEDED(g_musicVolumeControl->GetMasterVolume(&value));
+}
+
+bool set_media_app_volume(float value) {
+    if (!g_musicVolumeControl) return false;
+    return SUCCEEDED(g_musicVolumeControl->SetMasterVolume((std::clamp)(value, 0.0f, 1.0f), nullptr));
+}
+
+void refresh_volume_state() {
+    float value = g_volume;
+    if (g_musicVolumeControl) {
+        g_musicVolumeControl->Release();
+        g_musicVolumeControl = nullptr;
+    }
+    try {
+        if (g_session) {
+            const std::wstring appId = g_session.SourceAppUserModelId().c_str();
+            g_musicVolumeControl = find_media_app_volume(appId);
+        }
+    } catch (...) {
+        g_musicVolumeControl = nullptr;
+    }
+    g_volumeAvailable = get_media_app_volume(value);
+    if (g_volumeAvailable) g_volume = value;
+}
+
 std::wstring clean_text(std::wstring s) {
     s.erase(std::remove_if(s.begin(), s.end(), [](wchar_t c) {
         return c == L'\r' || c == L'\n' || c == 0;
@@ -82,18 +223,29 @@ std::wstring clean_text(std::wstring s) {
 
 HWND find_game_window() {
     DWORD pid = GetCurrentProcessId();
-    struct EnumData { DWORD pid; HWND found; } data{pid, nullptr};
+    struct EnumData { DWORD pid; HWND excluded; HWND found; long long area; } data{pid, g_window, nullptr, 0};
     EnumWindows([](HWND h, LPARAM lp) -> BOOL {
         auto* d = reinterpret_cast<EnumData*>(lp);
         DWORD owner = 0;
         GetWindowThreadProcessId(h, &owner);
-        if (owner == d->pid && IsWindowVisible(h) && GetWindow(h, GW_OWNER) == nullptr) {
+        if (owner != d->pid || h == d->excluded || !IsWindowVisible(h) || GetWindow(h, GW_OWNER) != nullptr)
+            return TRUE;
+        if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return TRUE;
+        RECT r{};
+        if (!GetClientRect(h, &r)) return TRUE;
+        const long long area = static_cast<long long>(r.right - r.left) * (r.bottom - r.top);
+        if (area > d->area) {
+            d->area = area;
             d->found = h;
-            return FALSE;
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&data));
     return data.found;
+}
+
+void refresh_game_window() {
+    // Re-scan periodically because some game launchers replace the main HWND.
+    g_gameWindow = find_game_window();
 }
 
 void set_message(std::wstring title, std::wstring artist, bool playing, bool hasSession, bool trace = false) {
@@ -128,11 +280,17 @@ void poll_media() {
         if (trace) log_event(current ? L"Poll: session returned" : L"Poll: no current session");
         if (!current) {
             g_session = nullptr;
+            if (g_musicVolumeControl) {
+                g_musicVolumeControl->Release();
+                g_musicVolumeControl = nullptr;
+            }
+            g_volumeAvailable = false;
             set_message(L"Нет активного трека", L"", false, false);
             return;
         }
         if (trace) log_event(L"Poll: storing current session");
         g_session = current;
+        refresh_volume_state();
         if (trace) log_event(L"Poll: media properties request starting");
         auto props = current.TryGetMediaPropertiesAsync().get();
         if (trace) log_event(L"Poll: media properties received");
@@ -154,6 +312,11 @@ void poll_media() {
     } catch (...) {
         static std::atomic<bool> reported{false};
         if (!reported.exchange(true)) log_event(L"Media session polling failed");
+        if (g_musicVolumeControl) {
+            g_musicVolumeControl->Release();
+            g_musicVolumeControl = nullptr;
+        }
+        g_volumeAvailable = false;
         set_message(L"Медиа недоступны", L"Проверьте Windows Media Session", false, false);
     }
 }
@@ -233,6 +396,58 @@ void draw_transport_icon(HDC dc, RECT area, int kind, COLORREF color) {
     }
 }
 
+void draw_volume_control(HDC dc, int width) {
+    const COLORREF iconColor = RGB(213, 220, 231);
+    RECT speaker{37, kVolumeTrackY - 4, 43, kVolumeTrackY + 4};
+    rounded_rect(dc, speaker, 2, iconColor);
+    draw_triangle(dc, POINT{41, kVolumeTrackY - 8}, POINT{52, kVolumeTrackY - 13},
+        POINT{52, kVolumeTrackY + 13}, iconColor);
+
+    const int right = (std::min)(kVolumeTrackRight, width - 70);
+    RECT track{ kVolumeTrackLeft, kVolumeTrackY - 2, right, kVolumeTrackY + 2 };
+    rounded_rect(dc, track, 4, RGB(63, 69, 80));
+    const int fill = kVolumeTrackLeft + static_cast<int>((right - kVolumeTrackLeft) * g_volume);
+    rounded_rect(dc, RECT{kVolumeTrackLeft, kVolumeTrackY - 2, fill, kVolumeTrackY + 2}, 4,
+        g_volumeAvailable ? RGB(80, 150, 255) : RGB(105, 111, 122));
+    HBRUSH knobBrush = CreateSolidBrush(RGB(245, 247, 250));
+    HPEN knobPen = CreatePen(PS_SOLID, 1, RGB(245, 247, 250));
+    HGDIOBJ oldBrush = SelectObject(dc, knobBrush);
+    HGDIOBJ oldPen = SelectObject(dc, knobPen);
+    Ellipse(dc, fill - 6, kVolumeTrackY - 6, fill + 6, kVolumeTrackY + 6);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(knobBrush);
+    DeleteObject(knobPen);
+
+    std::wstring label = L"—";
+    if (g_volumeAvailable)
+        label = std::to_wstring(static_cast<int>(g_volume * 100.0f + 0.5f)) + L"%";
+    draw_text(dc, label, RECT{right + 9, kVolumeTrackY - 10, width - 12, kVolumeTrackY + 10},
+        11, RGB(180, 188, 201));
+}
+
+void draw_equalizer(HDC dc) {
+    const ULONGLONG now = GetTickCount64();
+    const int centerY = kCollapsedH / 2;
+    for (int i = 0; i < 5; ++i) {
+        double wave = g_playing
+            ? (std::sin(static_cast<double>(now) * 0.008 + i * 1.15) + 1.0) * 0.5
+            : 0.0;
+        int height = g_playing ? 5 + static_cast<int>(wave * 16.0) : 4;
+        int x = 148 + i * 6;
+        COLORREF color = g_playing ? RGB(76, 205, 158) : RGB(91, 101, 112);
+        rounded_rect(dc, RECT{x, centerY - height / 2, x + 4, centerY + (height + 1) / 2}, 3, color);
+    }
+}
+
+void update_volume_from_x(int x) {
+    const float fraction = static_cast<float>(x - kVolumeTrackLeft) /
+        static_cast<float>(kVolumeTrackRight - kVolumeTrackLeft);
+    g_volume = (std::clamp)(fraction, 0.0f, 1.0f);
+    g_volumeAvailable = set_media_app_volume(g_volume);
+    InvalidateRect(g_window, nullptr, FALSE);
+}
+
 void update_window_region() {
     if (!g_window) return;
     const int diameter = (std::min)(g_currentH, 56);
@@ -286,6 +501,8 @@ void animate_window() {
         g_animating = false;
         KillTimer(g_window, kAnimationTimer);
         position_window();
+        if (!g_expanded && !g_noticeActive && !should_show_widget())
+            ShowWindow(g_window, SW_HIDE);
     }
 }
 
@@ -310,9 +527,24 @@ void paint_widget(HWND hwnd) {
     if (!expandedVisual) {
         RECT dot{18, 15, 30, 27};
         HBRUSH db = CreateSolidBrush(has ? (playing ? RGB(45, 220, 160) : RGB(245, 180, 70)) : RGB(100, 105, 115));
-        FillRect(mem, &dot, db); DeleteObject(db);
-        RECT tr{42, 4, client.right - 15, client.bottom - 4};
+        HPEN dp = CreatePen(PS_SOLID, 1, has ? (playing ? RGB(45, 220, 160) : RGB(245, 180, 70)) : RGB(100, 105, 115));
+        HGDIOBJ oldDotBrush = SelectObject(mem, db);
+        HGDIOBJ oldDotPen = SelectObject(mem, dp);
+        Ellipse(mem, dot.left, dot.top, dot.right, dot.bottom);
+        SelectObject(mem, oldDotBrush);
+        SelectObject(mem, oldDotPen);
+        DeleteObject(db);
+        DeleteObject(dp);
+        RECT tr{42, 4, client.right - 48, client.bottom - 4};
         draw_text(mem, has ? title : L"ninov.music", tr, 15, RGB(245, 247, 250));
+        draw_equalizer(mem);
+    } else if (g_noticeActive) {
+        draw_text(mem, L"[ninov_music] plugin loaded.", RECT{20, 22, client.right - 20, 48},
+            15, RGB(248, 249, 252));
+        draw_text(mem, L"creator: Pavel_Ninov.", RECT{20, 54, client.right - 20, 77},
+            12, RGB(177, 187, 201));
+        draw_text(mem, L"web: ninov.space.", RECT{20, 79, client.right - 20, 102},
+            12, RGB(115, 177, 255));
     } else {
         RECT head{18, 8, client.right - 18, 32};
         draw_text(mem, title, head, 15, RGB(248, 249, 252));
@@ -328,6 +560,7 @@ void paint_widget(HWND hwnd) {
         draw_transport_icon(mem, prev, 0, RGB(235, 239, 245));
         draw_transport_icon(mem, toggle, 1, RGB(255, 255, 255));
         draw_transport_icon(mem, next, 2, RGB(235, 239, 245));
+        draw_volume_control(mem, client.right);
     }
 
     BitBlt(dc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY);
@@ -343,19 +576,40 @@ LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kAnimationTimer) {
             animate_window();
+        } else if (wp == kNoticeTimer) {
+            if (g_noticeActive && GetTickCount64() >= g_noticeUntil) {
+                g_noticeActive = false;
+                KillTimer(hwnd, kNoticeTimer);
+                begin_animation(false);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
         } else if (wp == kPollTimer) {
+            refresh_game_window();
             poll_media();
-            bool visible = should_show_widget();
+            bool visible = should_show_widget() || g_noticeActive || g_expanded || g_animating;
             if (!visible && !g_expanded) ShowWindow(hwnd, SW_HIDE);
             else {
                 position_window();
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wp == kVizTimer) {
+            if (g_playing && !g_expanded) InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     case WM_LBUTTONUP: {
+        if (g_volumeDragging) {
+            g_volumeDragging = false;
+            ReleaseCapture();
+            return 0;
+        }
         if (g_animating) return 0;
+        if (g_noticeActive) {
+            g_noticeActive = false;
+            KillTimer(hwnd, kNoticeTimer);
+            begin_animation(false);
+            return 0;
+        }
         POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         if (!g_expanded) {
             begin_animation(true);
@@ -372,11 +626,35 @@ LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd, nullptr, TRUE);
         return 0;
     }
+    case WM_LBUTTONDOWN: {
+        if (g_expanded && !g_noticeActive && !g_animating) {
+            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (p.y >= kVolumeTrackY - 13 && p.y <= kVolumeTrackY + 13 &&
+                p.x >= kVolumeTrackLeft - 6 && p.x <= kVolumeTrackRight + 6) {
+                g_volumeDragging = true;
+                SetCapture(hwnd);
+                update_volume_from_x(p.x);
+                return 0;
+            }
+        }
+        break;
+    }
+    case WM_MOUSEMOVE:
+        if (g_volumeDragging) {
+            update_volume_from_x(GET_X_LPARAM(lp));
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        g_volumeDragging = false;
+        return 0;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
     case WM_DESTROY:
         KillTimer(hwnd, kPollTimer);
         KillTimer(hwnd, kAnimationTimer);
+        KillTimer(hwnd, kVizTimer);
+        KillTimer(hwnd, kNoticeTimer);
         PostQuitMessage(0);
         return 0;
     }
@@ -416,13 +694,18 @@ DWORD WINAPI plugin_thread_impl(void*) {
         log_event(layered ? L"Layered window configured" : L"SetLayeredWindowAttributes failed");
         UINT_PTR timer = SetTimer(g_window, kPollTimer, kPollMs, nullptr);
         log_event(timer ? L"Poll timer started" : L"SetTimer failed");
+        SetTimer(g_window, kVizTimer, kVizMs, nullptr);
         log_event(L"Initial media poll starting");
         poll_media();
         log_event(L"Initial media poll finished");
         log_event(L"Initial window positioning starting");
+        g_noticeActive = true;
+        g_noticeUntil = GetTickCount64() + kNoticeDurationMs;
+        begin_animation(true);
+        SetTimer(g_window, kNoticeTimer, kNoticeCheckMs, nullptr);
         position_window();
         log_event(L"Initial window positioning finished");
-        ShowWindow(g_window, SW_HIDE);
+        ShowWindow(g_window, SW_SHOWNOACTIVATE);
         log_event(L"Widget window initialized");
         MSG msg{};
         while (!g_stop.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -431,6 +714,10 @@ DWORD WINAPI plugin_thread_impl(void*) {
         }
         if (IsWindow(g_window)) DestroyWindow(g_window);
         g_window = nullptr;
+    }
+    if (g_musicVolumeControl) {
+        g_musicVolumeControl->Release();
+        g_musicVolumeControl = nullptr;
     }
     if (apartment_initialized) winrt::uninit_apartment();
     g_running = false;
