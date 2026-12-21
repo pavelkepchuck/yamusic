@@ -55,10 +55,15 @@ int g_animationToW = kCollapsedW, g_animationToH = kCollapsedH;
 ULONGLONG g_animationStart = 0;
 bool g_playing = false;
 bool g_hasSession = false;
+bool g_marqueeNeeded = false;
+ULONGLONG g_marqueeStart = 0;
 bool g_volumeDragging = false;
 bool g_volumeAvailable = false;
+bool g_volumeSetErrorLogged = false;
 float g_volume = 0.5f;
 ISimpleAudioVolume* g_musicVolumeControl = nullptr;
+wchar_t g_loggedVolumeAppId[kTextCapacity]{};
+bool g_volumeMatchLogged = false;
 wchar_t g_title[kTextCapacity] = L"Нет активного трека";
 wchar_t g_artist[kTextCapacity]{};
 GlobalSystemMediaTransportControlsSessionManager g_manager{nullptr};
@@ -97,6 +102,16 @@ std::wstring lowercase(std::wstring value) {
     return value;
 }
 
+bool contains_ordinal_ci(const std::wstring& text, const std::wstring& needle) {
+    if (needle.empty() || needle.size() > text.size()) return false;
+    const int length = static_cast<int>(needle.size());
+    for (size_t i = 0; i + needle.size() <= text.size(); ++i) {
+        if (CompareStringOrdinal(text.data() + i, length, needle.data(), length, TRUE) == CSTR_EQUAL)
+            return true;
+    }
+    return false;
+}
+
 bool process_matches_media_app(DWORD pid, const std::wstring& appId) {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process) return false;
@@ -123,6 +138,9 @@ bool process_matches_media_app(DWORD pid, const std::wstring& appId) {
 
             const std::wstring normalizedAppId = lowercase(appId);
             matches = !executable.empty() && normalizedAppId.find(executable) != std::wstring::npos;
+            if (!matches && normalizedAppId.find(L"yandex") != std::wstring::npos &&
+                (contains_ordinal_ci(executable, L"яндекс") || executable.find(L"yandex") != std::wstring::npos))
+                matches = true;
             size_t start = 0;
             while (!matches && start < normalizedAppId.size()) {
                 const size_t end = normalizedAppId.find_first_of(L"._!-", start);
@@ -205,7 +223,20 @@ void refresh_volume_state() {
     try {
         if (g_session) {
             const std::wstring appId = g_session.SourceAppUserModelId().c_str();
+            if (wcscmp(g_loggedVolumeAppId, appId.c_str()) != 0) {
+                const size_t length = (std::min)(appId.size(), kTextCapacity - 1);
+                std::copy_n(appId.data(), length, g_loggedVolumeAppId);
+                g_loggedVolumeAppId[length] = L'\0';
+                g_volumeMatchLogged = false;
+            }
             g_musicVolumeControl = find_media_app_volume(appId);
+            if (!g_volumeMatchLogged) {
+                log_event(std::wstring(L"Volume source app ID: ") + appId);
+                log_event(g_musicVolumeControl
+                    ? L"Volume: matching music app audio session found"
+                    : L"Volume: no matching music app audio session; slider unavailable");
+                g_volumeMatchLogged = true;
+            }
         }
     } catch (...) {
         g_musicVolumeControl = nullptr;
@@ -254,6 +285,7 @@ void set_message(std::wstring title, std::wstring artist, bool playing, bool has
     if (trace) log_event(L"State update: preparing text");
     const std::wstring cleanTitle = clean_text(std::move(title));
     const std::wstring cleanArtist = clean_text(std::move(artist));
+    if (wcscmp(g_title, cleanTitle.c_str()) != 0) g_marqueeStart = GetTickCount64();
     const size_t titleLength = (std::min)(cleanTitle.size(), kTextCapacity - 1);
     const size_t artistLength = (std::min)(cleanArtist.size(), kTextCapacity - 1);
     std::copy_n(cleanTitle.data(), titleLength, g_title);
@@ -285,6 +317,8 @@ void poll_media() {
                 g_musicVolumeControl = nullptr;
             }
             g_volumeAvailable = false;
+            g_loggedVolumeAppId[0] = L'\0';
+            g_volumeMatchLogged = false;
             set_message(L"Нет активного трека", L"", false, false);
             return;
         }
@@ -317,6 +351,8 @@ void poll_media() {
             g_musicVolumeControl = nullptr;
         }
         g_volumeAvailable = false;
+        g_loggedVolumeAppId[0] = L'\0';
+        g_volumeMatchLogged = false;
         set_message(L"Медиа недоступны", L"Проверьте Windows Media Session", false, false);
     }
 }
@@ -363,6 +399,49 @@ void draw_text(HDC dc, const std::wstring& text, RECT r, int size, COLORREF colo
     DeleteObject(font);
 }
 
+bool draw_marquee_text(HDC dc, const std::wstring& text, RECT area, int size, COLORREF color) {
+    if (text.empty()) return false;
+    HFONT font = CreateFontW(-size, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    if (!font) return false;
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    SIZE extent{};
+    const int textLength = static_cast<int>(text.size());
+    if (!GetTextExtentPoint32W(dc, text.c_str(), textLength, &extent)) {
+        SelectObject(dc, oldFont);
+        DeleteObject(font);
+        return false;
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color);
+    const int available = area.right - area.left;
+    if (extent.cx <= available) {
+        DrawTextW(dc, text.c_str(), -1, &area, DT_SINGLELINE | DT_VCENTER);
+        SelectObject(dc, oldFont);
+        DeleteObject(font);
+        return false;
+    }
+
+    TEXTMETRICW metrics{};
+    GetTextMetricsW(dc, &metrics);
+    const int y = area.top + ((area.bottom - area.top) - metrics.tmHeight) / 2;
+    constexpr int gap = 48;
+    constexpr ULONGLONG pixelsPerSecond = 32;
+    const int period = extent.cx + gap;
+    const ULONGLONG elapsed = GetTickCount64() - g_marqueeStart;
+    const int offset = static_cast<int>(((elapsed * pixelsPerSecond) / 1000) % period);
+    const int saved = SaveDC(dc);
+    if (saved) IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+    const int firstX = area.left - offset;
+    TextOutW(dc, firstX, y, text.c_str(), textLength);
+    TextOutW(dc, firstX + period, y, text.c_str(), textLength);
+    if (saved) RestoreDC(dc, saved);
+    SelectObject(dc, oldFont);
+    DeleteObject(font);
+    return true;
+}
+
 void draw_triangle(HDC dc, POINT a, POINT b, POINT c, COLORREF color) {
     POINT points[] = { a, b, c };
     HBRUSH brush = CreateSolidBrush(color);
@@ -396,12 +475,30 @@ void draw_transport_icon(HDC dc, RECT area, int kind, COLORREF color) {
     }
 }
 
+void draw_volume_icon(HDC dc) {
+    const COLORREF color = RGB(213, 220, 231);
+    POINT speaker[] = {
+        {37, kVolumeTrackY - 4}, {42, kVolumeTrackY - 4},
+        {51, kVolumeTrackY - 11}, {51, kVolumeTrackY + 11},
+        {42, kVolumeTrackY + 4}, {37, kVolumeTrackY + 4}
+    };
+    HBRUSH brush = CreateSolidBrush(color);
+    HPEN pen = CreatePen(PS_SOLID, 1, color);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    Polygon(dc, speaker, 6);
+    POINT wave1[] = {{54, kVolumeTrackY - 5}, {58, kVolumeTrackY}, {54, kVolumeTrackY + 5}};
+    POINT wave2[] = {{57, kVolumeTrackY - 9}, {63, kVolumeTrackY}, {57, kVolumeTrackY + 9}};
+    Polyline(dc, wave1, 3);
+    Polyline(dc, wave2, 3);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
 void draw_volume_control(HDC dc, int width) {
-    const COLORREF iconColor = RGB(213, 220, 231);
-    RECT speaker{37, kVolumeTrackY - 4, 43, kVolumeTrackY + 4};
-    rounded_rect(dc, speaker, 2, iconColor);
-    draw_triangle(dc, POINT{41, kVolumeTrackY - 8}, POINT{52, kVolumeTrackY - 13},
-        POINT{52, kVolumeTrackY + 13}, iconColor);
+    draw_volume_icon(dc);
 
     const int right = (std::min)(kVolumeTrackRight, width - 70);
     RECT track{ kVolumeTrackLeft, kVolumeTrackY - 2, right, kVolumeTrackY + 2 };
@@ -409,8 +506,9 @@ void draw_volume_control(HDC dc, int width) {
     const int fill = kVolumeTrackLeft + static_cast<int>((right - kVolumeTrackLeft) * g_volume);
     rounded_rect(dc, RECT{kVolumeTrackLeft, kVolumeTrackY - 2, fill, kVolumeTrackY + 2}, 4,
         g_volumeAvailable ? RGB(80, 150, 255) : RGB(105, 111, 122));
-    HBRUSH knobBrush = CreateSolidBrush(RGB(245, 247, 250));
-    HPEN knobPen = CreatePen(PS_SOLID, 1, RGB(245, 247, 250));
+    const COLORREF knobColor = g_volumeAvailable ? RGB(245, 247, 250) : RGB(133, 141, 153);
+    HBRUSH knobBrush = CreateSolidBrush(knobColor);
+    HPEN knobPen = CreatePen(PS_SOLID, 1, knobColor);
     HGDIOBJ oldBrush = SelectObject(dc, knobBrush);
     HGDIOBJ oldPen = SelectObject(dc, knobPen);
     Ellipse(dc, fill - 6, kVolumeTrackY - 6, fill + 6, kVolumeTrackY + 6);
@@ -419,7 +517,7 @@ void draw_volume_control(HDC dc, int width) {
     DeleteObject(knobBrush);
     DeleteObject(knobPen);
 
-    std::wstring label = L"—";
+    std::wstring label = L"N/A";
     if (g_volumeAvailable)
         label = std::to_wstring(static_cast<int>(g_volume * 100.0f + 0.5f)) + L"%";
     draw_text(dc, label, RECT{right + 9, kVolumeTrackY - 10, width - 12, kVolumeTrackY + 10},
@@ -445,6 +543,12 @@ void update_volume_from_x(int x) {
         static_cast<float>(kVolumeTrackRight - kVolumeTrackLeft);
     g_volume = (std::clamp)(fraction, 0.0f, 1.0f);
     g_volumeAvailable = set_media_app_volume(g_volume);
+    if (!g_volumeAvailable && !g_volumeSetErrorLogged) {
+        log_event(L"Volume: SetMasterVolume failed for matched music session");
+        g_volumeSetErrorLogged = true;
+    } else if (g_volumeAvailable) {
+        g_volumeSetErrorLogged = false;
+    }
     InvalidateRect(g_window, nullptr, FALSE);
 }
 
@@ -522,6 +626,7 @@ void paint_widget(HWND hwnd) {
 
     std::wstring title(g_title), artist(g_artist);
     bool playing = g_playing, has = g_hasSession;
+    g_marqueeNeeded = false;
 
     const bool expandedVisual = g_currentH > kCollapsedH + 16;
     if (!expandedVisual) {
@@ -536,7 +641,7 @@ void paint_widget(HWND hwnd) {
         DeleteObject(db);
         DeleteObject(dp);
         RECT tr{42, 4, client.right - 48, client.bottom - 4};
-        draw_text(mem, has ? title : L"ninov.music", tr, 15, RGB(245, 247, 250));
+        g_marqueeNeeded = draw_marquee_text(mem, has ? title : L"ninov.music", tr, 15, RGB(245, 247, 250));
         draw_equalizer(mem);
     } else if (g_noticeActive) {
         draw_text(mem, L"[ninov_music] plugin loaded.", RECT{20, 22, client.right - 20, 48},
@@ -547,7 +652,7 @@ void paint_widget(HWND hwnd) {
             12, RGB(115, 177, 255));
     } else {
         RECT head{18, 8, client.right - 18, 32};
-        draw_text(mem, title, head, 15, RGB(248, 249, 252));
+        g_marqueeNeeded = draw_marquee_text(mem, title, head, 15, RGB(248, 249, 252));
         RECT sub{18, 31, client.right - 18, 52};
         draw_text(mem, artist.empty() ? (has ? L" " : L"Ожидание воспроизведения") : artist, sub, 12, RGB(150, 160, 174));
         const int cy = 80;
@@ -594,7 +699,8 @@ LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (wp == kVizTimer) {
-            if (g_playing && !g_expanded) InvalidateRect(hwnd, nullptr, FALSE);
+            if (g_marqueeNeeded || (g_playing && !g_expanded))
+                InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     case WM_LBUTTONUP: {
@@ -627,7 +733,7 @@ LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONDOWN: {
-        if (g_expanded && !g_noticeActive && !g_animating) {
+        if (g_expanded && g_volumeAvailable && !g_noticeActive && !g_animating) {
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             if (p.y >= kVolumeTrackY - 13 && p.y <= kVolumeTrackY + 13 &&
                 p.x >= kVolumeTrackLeft - 6 && p.x <= kVolumeTrackRight + 6) {
