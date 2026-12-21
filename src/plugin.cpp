@@ -112,6 +112,37 @@ bool contains_ordinal_ci(const std::wstring& text, const std::wstring& needle) {
     return false;
 }
 
+bool media_identity_matches_text(const std::wstring& text, const std::wstring& appId) {
+    const std::wstring normalizedAppId = lowercase(appId);
+    if (normalizedAppId.find(L"yandex") != std::wstring::npos &&
+        (contains_ordinal_ci(text, L"яндекс") || contains_ordinal_ci(text, L"yandex"))) return true;
+    if (normalizedAppId.find(L"spotify") != std::wstring::npos &&
+        contains_ordinal_ci(text, L"spotify")) return true;
+
+    size_t start = 0;
+    while (start < normalizedAppId.size()) {
+        const size_t end = normalizedAppId.find_first_of(L"._!-", start);
+        const size_t tokenEnd = end == std::wstring::npos ? normalizedAppId.size() : end;
+        const std::wstring token = normalizedAppId.substr(start, tokenEnd - start);
+        const bool genericToken = token == L"music" || token == L"desktop" || token == L"application" ||
+            token == L"app" || token == L"player";
+        if (token.size() >= 4 && !genericToken && contains_ordinal_ci(text, token)) return true;
+        start = tokenEnd + 1;
+    }
+    return false;
+}
+
+std::wstring process_image_path(DWORD pid) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return {};
+    wchar_t path[MAX_PATH]{};
+    DWORD length = MAX_PATH;
+    std::wstring result;
+    if (QueryFullProcessImageNameW(process, 0, path, &length)) result.assign(path, length);
+    CloseHandle(process);
+    return result;
+}
+
 bool process_matches_media_app(DWORD pid, const std::wstring& appId) {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process) return false;
@@ -127,79 +158,111 @@ bool process_matches_media_app(DWORD pid, const std::wstring& appId) {
     }
 
     if (!matches) {
-        wchar_t imagePath[MAX_PATH]{};
-        DWORD imageLength = MAX_PATH;
-        if (QueryFullProcessImageNameW(process, 0, imagePath, &imageLength)) {
-            std::wstring executable(imagePath, imageLength);
-            const size_t slash = executable.find_last_of(L"\\/");
-            executable = lowercase(executable.substr(slash == std::wstring::npos ? 0 : slash + 1));
-            const size_t dot = executable.find_last_of(L'.');
-            if (dot != std::wstring::npos) executable.resize(dot);
-
-            const std::wstring normalizedAppId = lowercase(appId);
-            matches = !executable.empty() && normalizedAppId.find(executable) != std::wstring::npos;
-            if (!matches && normalizedAppId.find(L"yandex") != std::wstring::npos &&
-                (contains_ordinal_ci(executable, L"яндекс") || executable.find(L"yandex") != std::wstring::npos))
-                matches = true;
-            size_t start = 0;
-            while (!matches && start < normalizedAppId.size()) {
-                const size_t end = normalizedAppId.find_first_of(L"._!-", start);
-                const size_t tokenEnd = end == std::wstring::npos ? normalizedAppId.size() : end;
-                const std::wstring token = normalizedAppId.substr(start, tokenEnd - start);
-                if (token.size() >= 4 && executable.find(token) != std::wstring::npos) matches = true;
-                start = tokenEnd + 1;
-            }
-        }
+        std::wstring executable = process_image_path(pid);
+        const size_t slash = executable.find_last_of(L"\\/");
+        executable = executable.substr(slash == std::wstring::npos ? 0 : slash + 1);
+        const size_t dot = executable.find_last_of(L'.');
+        if (dot != std::wstring::npos) executable.resize(dot);
+        matches = media_identity_matches_text(executable, appId);
     }
     CloseHandle(process);
     return matches;
 }
 
-ISimpleAudioVolume* find_media_app_volume(const std::wstring& appId) {
+bool session_matches_media_app(IAudioSessionControl* control, DWORD pid, const std::wstring& appId,
+    bool trace) {
+    if (pid && process_matches_media_app(pid, appId)) return true;
+
+    LPWSTR displayName = nullptr;
+    LPWSTR iconPath = nullptr;
+    bool matches = false;
+    if (SUCCEEDED(control->GetDisplayName(&displayName)) && displayName) {
+        const std::wstring display(displayName);
+        matches = media_identity_matches_text(display, appId);
+        if (trace) log_event(std::wstring(L"Audio session display: ") + display);
+        CoTaskMemFree(displayName);
+    }
+    if (!matches && SUCCEEDED(control->GetIconPath(&iconPath)) && iconPath) {
+        const std::wstring path(iconPath);
+        matches = media_identity_matches_text(path, appId);
+        if (trace) log_event(std::wstring(L"Audio session icon path: ") + path);
+        CoTaskMemFree(iconPath);
+    } else if (iconPath) {
+        CoTaskMemFree(iconPath);
+    }
+    return matches;
+}
+
+ISimpleAudioVolume* find_media_app_volume(const std::wstring& appId, bool trace) {
     IMMDeviceEnumerator* enumerator = nullptr;
-    IMMDevice* device = nullptr;
-    IAudioSessionManager2* manager = nullptr;
-    IAudioSessionEnumerator* sessions = nullptr;
+    IMMDeviceCollection* devices = nullptr;
     ISimpleAudioVolume* best = nullptr;
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
         IID_PPV_ARGS(&enumerator));
-    if (SUCCEEDED(hr)) hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
-    if (SUCCEEDED(hr)) hr = device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
-        reinterpret_cast<void**>(&manager));
-    if (SUCCEEDED(hr)) hr = manager->GetSessionEnumerator(&sessions);
+    if (SUCCEEDED(hr)) hr = enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices);
     if (SUCCEEDED(hr)) {
-        int count = 0;
-        if (SUCCEEDED(sessions->GetCount(&count))) {
-            for (int i = 0; i < count; ++i) {
-                IAudioSessionControl* control = nullptr;
-                if (FAILED(sessions->GetSession(i, &control)) || !control) continue;
-                AudioSessionState state = AudioSessionStateExpired;
-                control->GetState(&state);
-                IAudioSessionControl2* control2 = nullptr;
-                DWORD pid = 0;
-                ISimpleAudioVolume* simple = nullptr;
-                if (state != AudioSessionStateExpired &&
-                    SUCCEEDED(control->QueryInterface(IID_PPV_ARGS(&control2))) && control2) {
-                    control2->GetProcessId(&pid);
-                    if (pid && process_matches_media_app(pid, appId))
-                        control->QueryInterface(IID_PPV_ARGS(&simple));
+        UINT deviceCount = 0;
+        if (SUCCEEDED(devices->GetCount(&deviceCount))) {
+            bool foundActive = false;
+            for (UINT d = 0; d < deviceCount && !foundActive; ++d) {
+                IMMDevice* device = nullptr;
+                IAudioSessionManager2* manager = nullptr;
+                IAudioSessionEnumerator* sessions = nullptr;
+                if (FAILED(devices->Item(d, &device)) || !device) continue;
+                HRESULT deviceHr = device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
+                    nullptr, reinterpret_cast<void**>(&manager));
+                if (SUCCEEDED(deviceHr)) deviceHr = manager->GetSessionEnumerator(&sessions);
+                if (SUCCEEDED(deviceHr)) {
+                    int sessionCount = 0;
+                    if (SUCCEEDED(sessions->GetCount(&sessionCount))) {
+                        for (int i = 0; i < sessionCount; ++i) {
+                            IAudioSessionControl* control = nullptr;
+                            if (FAILED(sessions->GetSession(i, &control)) || !control) continue;
+                            AudioSessionState state = AudioSessionStateExpired;
+                            control->GetState(&state);
+                            IAudioSessionControl2* control2 = nullptr;
+                            DWORD pid = 0;
+                            if (SUCCEEDED(control->QueryInterface(IID_PPV_ARGS(&control2))) && control2) {
+                                control2->GetProcessId(&pid);
+                            }
+                            if (trace && state != AudioSessionStateExpired) {
+                                std::wstring candidate = L"Audio session PID=" + std::to_wstring(pid) +
+                                    L" state=" + std::to_wstring(static_cast<int>(state));
+                                const std::wstring image = process_image_path(pid);
+                                if (!image.empty()) candidate += L" image=" + image;
+                                log_event(candidate);
+                            }
+
+                            ISimpleAudioVolume* simple = nullptr;
+                            const bool matches = state != AudioSessionStateExpired &&
+                                session_matches_media_app(control, pid, appId, trace);
+                            if (matches) {
+                                const HRESULT volumeHr = control->QueryInterface(IID_PPV_ARGS(&simple));
+                                if (trace) log_event(SUCCEEDED(volumeHr)
+                                    ? L"Audio session matched and volume interface acquired"
+                                    : L"Audio session matched but volume interface query failed");
+                            }
+                            if (control2) control2->Release();
+                            control->Release();
+                            if (!simple) continue;
+                            if (state == AudioSessionStateActive) {
+                                if (best) best->Release();
+                                best = simple;
+                                foundActive = true;
+                                break;
+                            }
+                            if (!best) best = simple;
+                            else simple->Release();
+                        }
+                    }
                 }
-                if (control2) control2->Release();
-                control->Release();
-                if (!simple) continue;
-                if (state == AudioSessionStateActive) {
-                    if (best) best->Release();
-                    best = simple;
-                    break;
-                }
-                if (!best) best = simple;
-                else simple->Release();
+                if (sessions) sessions->Release();
+                if (manager) manager->Release();
+                device->Release();
             }
         }
     }
-    if (sessions) sessions->Release();
-    if (manager) manager->Release();
-    if (device) device->Release();
+    if (devices) devices->Release();
     if (enumerator) enumerator->Release();
     return best;
 }
@@ -229,7 +292,7 @@ void refresh_volume_state() {
                 g_loggedVolumeAppId[length] = L'\0';
                 g_volumeMatchLogged = false;
             }
-            g_musicVolumeControl = find_media_app_volume(appId);
+            g_musicVolumeControl = find_media_app_volume(appId, !g_volumeMatchLogged);
             if (!g_volumeMatchLogged) {
                 log_event(std::wstring(L"Volume source app ID: ") + appId);
                 log_event(g_musicVolumeControl
