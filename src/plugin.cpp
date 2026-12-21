@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <mmsystem.h>
 #include <atomic>
 #include <string>
 #include <thread>
@@ -30,8 +31,8 @@ constexpr UINT_PTR kAnimationTimer = 2;
 constexpr UINT_PTR kVizTimer = 3;
 constexpr UINT_PTR kNoticeTimer = 4;
 constexpr UINT kPollMs = 850;
-constexpr UINT kAnimationFrameMs = 15;
-constexpr UINT kVizMs = 65;
+constexpr UINT kAnimationFrameMs = 16;
+constexpr UINT kVizMs = 16;
 constexpr UINT kNoticeCheckMs = 80;
 constexpr ULONGLONG kAnimationDurationMs = 230;
 constexpr ULONGLONG kNoticeDurationMs = 4200;
@@ -47,6 +48,8 @@ HWND g_window = nullptr;
 HWND g_gameWindow = nullptr;
 bool g_expanded = false;
 bool g_animating = false;
+bool g_animationTimerResolution = false;
+bool g_vizTimerResolution = false;
 bool g_noticeActive = false;
 ULONGLONG g_noticeUntil = 0;
 int g_currentW = kCollapsedW, g_currentH = kCollapsedH;
@@ -158,12 +161,17 @@ bool process_matches_media_app(DWORD pid, const std::wstring& appId) {
     }
 
     if (!matches) {
-        std::wstring executable = process_image_path(pid);
+        const std::wstring imagePath = process_image_path(pid);
+        // Yandex's AUMID is Russian, while the install directory uses the
+        // stable ASCII product name. Match the full path before reducing it
+        // to the localized executable filename.
+        matches = media_identity_matches_text(imagePath, appId);
+        std::wstring executable = imagePath;
         const size_t slash = executable.find_last_of(L"\\/");
         executable = executable.substr(slash == std::wstring::npos ? 0 : slash + 1);
         const size_t dot = executable.find_last_of(L'.');
         if (dot != std::wstring::npos) executable.resize(dot);
-        matches = media_identity_matches_text(executable, appId);
+        if (!matches) matches = media_identity_matches_text(executable, appId);
     }
     CloseHandle(process);
     return matches;
@@ -171,7 +179,10 @@ bool process_matches_media_app(DWORD pid, const std::wstring& appId) {
 
 bool session_matches_media_app(IAudioSessionControl* control, DWORD pid, const std::wstring& appId,
     bool trace) {
-    if (pid && process_matches_media_app(pid, appId)) return true;
+    if (pid && process_matches_media_app(pid, appId)) {
+        if (trace) log_event(L"Audio session matched by owning process");
+        return true;
+    }
 
     LPWSTR displayName = nullptr;
     LPWSTR iconPath = nullptr;
@@ -357,6 +368,12 @@ void set_message(std::wstring title, std::wstring artist, bool playing, bool has
     std::copy_n(cleanArtist.data(), artistLength, g_artist);
     g_artist[artistLength] = L'\0';
     if (trace) log_event(L"State update: artist stored");
+    if (playing && !g_vizTimerResolution && timeBeginPeriod(1) == TIMERR_NOERROR)
+        g_vizTimerResolution = true;
+    else if (!playing && g_vizTimerResolution) {
+        timeEndPeriod(1);
+        g_vizTimerResolution = false;
+    }
     g_playing = playing;
     g_hasSession = hasSession;
     if (trace) log_event(L"State update: complete");
@@ -619,7 +636,7 @@ void update_window_region() {
     if (!g_window) return;
     const int diameter = (std::min)(g_currentH, 56);
     HRGN region = CreateRoundRectRgn(0, 0, g_currentW + 1, g_currentH + 1, diameter, diameter);
-    if (region && !SetWindowRgn(g_window, region, TRUE)) DeleteObject(region);
+    if (region && !SetWindowRgn(g_window, region, FALSE)) DeleteObject(region);
 }
 
 void position_window() {
@@ -633,10 +650,12 @@ void position_window() {
         ClientToScreen(g_gameWindow, &p);
         int x = p.x + ((r.right - r.left) - width) / 2;
         int y = p.y + 12;
-        SetWindowPos(g_window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(g_window, HWND_TOPMOST, x, y, width, height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
     } else {
         int x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
-        SetWindowPos(g_window, HWND_TOPMOST, x, 12, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(g_window, HWND_TOPMOST, x, 12, width, height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
     }
     update_window_region();
 }
@@ -650,6 +669,8 @@ void begin_animation(bool expand) {
     g_animationToH = expand ? kExpandedH : kCollapsedH;
     g_animationStart = GetTickCount64();
     g_animating = true;
+    if (!g_animationTimerResolution && timeBeginPeriod(1) == TIMERR_NOERROR)
+        g_animationTimerResolution = true;
     SetTimer(g_window, kAnimationTimer, kAnimationFrameMs, nullptr);
 }
 
@@ -667,6 +688,10 @@ void animate_window() {
         g_currentH = g_animationToH;
         g_animating = false;
         KillTimer(g_window, kAnimationTimer);
+        if (g_animationTimerResolution) {
+            timeEndPeriod(1);
+            g_animationTimerResolution = false;
+        }
         position_window();
         if (!g_expanded && !g_noticeActive && !should_show_widget())
             ShowWindow(g_window, SW_HIDE);
@@ -822,6 +847,14 @@ LRESULT CALLBACK widget_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         KillTimer(hwnd, kPollTimer);
         KillTimer(hwnd, kAnimationTimer);
+        if (g_animationTimerResolution) {
+            timeEndPeriod(1);
+            g_animationTimerResolution = false;
+        }
+        if (g_vizTimerResolution) {
+            timeEndPeriod(1);
+            g_vizTimerResolution = false;
+        }
         KillTimer(hwnd, kVizTimer);
         KillTimer(hwnd, kNoticeTimer);
         PostQuitMessage(0);
